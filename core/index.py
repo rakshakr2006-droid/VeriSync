@@ -8,10 +8,19 @@ parse_pdf -> extract_metadata -> chunk_document, with parsed pages cached
 in store/parsed so each PDF is processed only once. Also builds dense
 (embedding) vectors for the clauses, cached in store/embeddings.npy.
 """
+import hashlib
 import json
+import os
 import re
+import shutil
+import stat
+import tempfile
+import threading
 import time
-from pathlib import Path
+import zipfile
+import zlib
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import List, Optional
 
 import numpy as np
 from rank_bm25 import BM25Okapi
@@ -22,6 +31,8 @@ from core.chunker import chunk_document
 
 ROOT = Path(__file__).resolve().parent.parent
 PDF_DIR = ROOT / "data" / "circulars"
+CIRCULARS_ZIP_NAME = "circulars_zip-min.zip"
+CIRCULARS_ZIP_PATH = PDF_DIR / CIRCULARS_ZIP_NAME
 PARSED_DIR = ROOT / "store" / "parsed"
 EMB_PATH = ROOT / "store" / "embeddings.npy"
 MODEL_NAME = "all-MiniLM-L6-v2"
@@ -30,6 +41,7 @@ STOP_WORDS = {"a", "an", "the", "to", "of", "on", "in", "is", "are", "at",
               "for", "and", "or", "be", "will", "by", "from", "with", "all"}
 
 _cache = {}
+_extract_lock = threading.Lock()
 
 
 def tokenize(text):
@@ -40,6 +52,101 @@ def tokenize(text):
 
 def _cache_path(pdf):
     return PARSED_DIR / (pdf.stem + ".json")
+
+
+def _validate_zip_member_path(raw_name: str, external_attr: int) -> PurePosixPath:
+    """Validate a ZIP entry path and reject absolute paths, traversals, or symlinks."""
+    if not raw_name or "\x00" in raw_name:
+        raise ValueError(f"Unsafe ZIP entry path: {raw_name!r}")
+    if raw_name.startswith(("/", "\\")) or PureWindowsPath(raw_name).drive:
+        raise ValueError(f"Unsafe absolute ZIP entry path: {raw_name!r}")
+
+    normalized = raw_name.replace("\\", "/")
+    posix_path = PurePosixPath(normalized)
+    if posix_path.is_absolute() or ".." in posix_path.parts:
+        raise ValueError(f"Unsafe ZIP entry path traversal: {raw_name!r}")
+    if posix_path.parts and ":" in posix_path.parts[0]:
+        raise ValueError(f"Unsafe ZIP drive path: {raw_name!r}")
+
+    mode = (external_attr >> 16) & 0o170000
+    if stat.S_ISLNK(mode):
+        raise ValueError(f"Unsafe symlink entry in ZIP: {raw_name!r}")
+
+    return posix_path
+
+
+def ensure_circulars_extracted(
+    pdf_dir: Optional[Path] = None,
+    zip_path: Optional[Path] = None,
+) -> List[Path]:
+    """Ensure circular PDFs exist in pdf_dir, extracting circulars_zip-min.zip once if needed."""
+    target_dir = Path(pdf_dir) if pdf_dir is not None else PDF_DIR
+    candidate_in_dir = target_dir / CIRCULARS_ZIP_NAME
+    if zip_path is not None:
+        archive_path = Path(zip_path)
+    elif pdf_dir is not None or candidate_in_dir.is_file():
+        archive_path = candidate_in_dir
+    else:
+        archive_path = CIRCULARS_ZIP_PATH
+
+    with _extract_lock:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        existing_pdfs = sorted(target_dir.glob("*.pdf"))
+        if existing_pdfs:
+            return existing_pdfs
+
+        if not archive_path.is_file():
+            raise FileNotFoundError(
+                f"No PDFs found in {target_dir} and ZIP archive not found at {archive_path}"
+            )
+
+        resolved_target = target_dir.resolve()
+        resolved_archive = archive_path.resolve()
+        staged_names: set[str] = set()
+
+        try:
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                with tempfile.TemporaryDirectory(dir=resolved_target, prefix=".tmp_extract_") as tmp_dir:
+                    tmp_path = Path(tmp_dir)
+                    extracted_files: List[Path] = []
+
+                    for info in zf.infolist():
+                        posix_path = _validate_zip_member_path(info.filename, info.external_attr)
+                        if info.is_dir():
+                            continue
+                        if "__MACOSX" in posix_path.parts or posix_path.name.startswith("._"):
+                            continue
+                        if posix_path.suffix.lower() != ".pdf":
+                            continue
+
+                        dest_name = posix_path.name
+                        if not dest_name or dest_name in {".", ".."} or "/" in dest_name or "\\" in dest_name:
+                            raise ValueError(f"Unsafe PDF filename in ZIP: {info.filename!r}")
+
+                        final_dest = (resolved_target / dest_name).resolve()
+                        if final_dest.parent != resolved_target or final_dest == resolved_archive:
+                            raise ValueError(f"Unsafe extraction target for ZIP entry: {info.filename!r}")
+
+                        if dest_name in staged_names:
+                            continue
+                        staged_names.add(dest_name)
+
+                        staged_file = tmp_path / dest_name
+                        with zf.open(info, "r") as src, open(staged_file, "wb") as dst:
+                            shutil.copyfileobj(src, dst, length=64 * 1024)
+                        extracted_files.append(staged_file)
+
+                    if not extracted_files:
+                        raise RuntimeError(f"ZIP archive {archive_path} contains no PDF files.")
+
+                    for staged_file in extracted_files:
+                        os.replace(staged_file, resolved_target / staged_file.name)
+        except (ValueError, FileNotFoundError, RuntimeError):
+            raise
+        except (zipfile.BadZipFile, zipfile.LargeZipFile, EOFError, zlib.error, NotImplementedError, OSError) as exc:
+            raise RuntimeError(f"Failed to extract circular PDFs from {archive_path}: {exc}") from exc
+
+        return sorted(target_dir.glob("*.pdf"))
 
 
 def get_pages(pdf):
@@ -53,7 +160,16 @@ def get_pages(pdf):
             saved = json.loads(cache_file.read_text(encoding="utf-8"))
             if saved.get("stamp") == stamp:
                 return saved["pages"]
-        except (json.JSONDecodeError, KeyError):
+            pages = saved.get("pages")
+            if isinstance(pages, list) and pages:
+                if CIRCULARS_ZIP_PATH.is_file() and pdf.parent.resolve() == PDF_DIR.resolve():
+                    return pages
+                saved_sha = str(saved.get("pdf_sha256") or "").strip().lower()
+                if saved_sha:
+                    file_sha = hashlib.sha256(pdf.read_bytes()).hexdigest().lower()
+                    if saved_sha == file_sha:
+                        return pages
+        except (json.JSONDecodeError, KeyError, OSError):
             pass  # broken cache file, parse again
 
     pages = parse_pdf(pdf)
@@ -71,7 +187,7 @@ def get_pages(pdf):
 
 def load_clauses():
     """Parse every real PDF and return a flat list of clause dicts."""
-    pdfs = sorted(PDF_DIR.glob("*.pdf"))
+    pdfs = ensure_circulars_extracted()
     if not pdfs:
         raise FileNotFoundError(f"No PDFs found in {PDF_DIR}")
 
