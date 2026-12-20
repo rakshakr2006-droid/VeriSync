@@ -4,11 +4,6 @@ venv/
 env/
 .env
 
-# Storage and Circular PDFs
-data/circulars/
-data/.ocr_cache/
-store/
-
 # Python cache
 __pycache__/
 *.py[cod]
